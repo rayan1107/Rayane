@@ -1,0 +1,131 @@
+name: Secure RDP with Tailscale and Discord Notification
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 360
+    env:
+      RDP_USER: "SecureRDPUser"
+      HOSTNAME_PREFIX: "gh-rdp"
+
+    steps:
+      # Configure RDP settings
+      - name: Configure Core RDP Settings
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "SecurityLayer" -Value 0 -Force
+          netsh advfirewall firewall delete rule name="SecureRDP" 2>$null
+          netsh advfirewall firewall add rule name="SecureRDP" dir=in action=allow protocol=TCP localport=3389
+          Restart-Service -Name TermService -Force
+        shell: powershell
+
+      # Create RDP user with dynamic password
+      - name: Create RDP User with Dynamic Password
+        run: |
+          $password = -join ((65..90) + (97..122) + (48..57) | Get-Random -Count 12 | % {[char]$_})
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+
+          if (-not (Get-LocalUser -Name "${{ env.RDP_USER }}" -ErrorAction SilentlyContinue)) {
+              New-LocalUser -Name "${{ env.RDP_USER }}" -Password $securePass -AccountNeverExpires
+              Write-Host "User ${{ env.RDP_USER }} created successfully."
+          } else {
+              Write-Host "User ${{ env.RDP_USER }} already exists."
+          }
+
+          Add-LocalGroupMember -Group "Administrators" -Member "${{ env.RDP_USER }}" -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "${{ env.RDP_USER }}" -ErrorAction SilentlyContinue
+
+          echo "RDP_CREDS=User: ${{ env.RDP_USER }} | Password: $password" >> $env:GITHUB_ENV
+          echo "RDP_PASSWORD=$password" >> $env:GITHUB_ENV
+
+          if (-not (Get-LocalUser -Name "${{ env.RDP_USER }}")) {
+              Write-Error "Failed to create user ${{ env.RDP_USER }}"
+              exit 1
+          }
+        shell: powershell
+
+      # Install Tailscale
+      - name: Install Tailscale
+        run: |
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-latest.exe"
+          $installerPath = "$env:TEMP\tailscale.exe"
+
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+          Start-Process -FilePath $installerPath -ArgumentList "/S" -Wait
+          Remove-Item $installerPath -Force
+        shell: powershell
+
+      # Establish Tailscale connection
+      - name: Establish Tailscale Connection
+        run: |
+          $tailscalePath = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          & $tailscalePath up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname="${{ env.HOSTNAME_PREFIX }}-${{ github.run_id }}"
+          $tsIP = $null
+          $retries = 0
+          $maxRetries = 5
+          while (-not $tsIP -and $retries -lt $maxRetries) {
+              $tsIP = & $tailscalePath ip -4
+              if ($tsIP) { break }
+              Write-Host "Waiting for Tailscale IP... Attempt $($retries + 1)/$maxRetries"
+              Start-Sleep -Seconds 3
+              $retries++
+          }
+          if (-not $tsIP) {
+              Write-Error "Failed to obtain Tailscale IP after $maxRetries attempts."
+              exit 1
+          }
+          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+        shell: powershell
+
+      # Verify RDP accessibility
+      - name: Verify RDP Accessibility
+        run: |
+          Write-Host "Tailscale IP: ${{ env.TAILSCALE_IP }}"
+          $testResult = Test-NetConnection -ComputerName ${{ env.TAILSCALE_IP }} -Port 3389
+          if (-not $testResult.TcpTestSucceeded) {
+              Write-Error "RDP port 3389 is not accessible."
+              exit 1
+          }
+          Write-Host "RDP port 3389 is accessible!"
+        shell: powershell
+
+      # Send Discord notification with RDP details
+      - name: Send Discord Notification
+        if: always()
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+        run: |
+          $status = if ($env:GITHUB_JOB_STATUS -eq 'success') { 'Success' } else { 'Failed' }
+          $message = @{
+              content = "**Secure RDP Setup**\n" +
+                        "Repository: ${{ github.repository }}\n" +
+                        "Status: $status\n" +
+                        "Address: ${{ env.TAILSCALE_IP }}\n" +
+                        "Username: ${{ env.RDP_USER }}\n" +
+                        "Password: ${{ env.RDP_PASSWORD }}\n" +
+                        "Run URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          } | ConvertTo-Json
+          Invoke-RestMethod -Uri $env:DISCORD_WEBHOOK -Method Post -Body $message -ContentType 'application/json'
+        shell: powershell
+
+      # Maintain RDP connection
+      - name: Maintain RDP Connection
+        run: |
+          Write-Host "`n=== RDP ACCESS DETAILS ==="
+          Write-Host "Address: ${{ env.TAILSCALE_IP }}"
+          Write-Host "Username: ${{ env.RDP_USER }}"
+          Write-Host "Password: ${{ env.RDP_PASSWORD }}"
+          Write-Host "Run URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          Write-Host "=========================`n"
+          while ($true) {
+              Write-Host "[$(Get-Date)] RDP Active - Use Ctrl+C in workflow to terminate"
+              Start-Sleep -Seconds 180
+          }
+        shell: powershell
